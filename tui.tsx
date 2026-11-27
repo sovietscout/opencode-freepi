@@ -24,7 +24,13 @@ const BASE = "https://api.freepi.ai";
 const PROVIDER = "freepi";
 const CONSENT_VERSION = "4";
 const POLL_MS = Number(process.env.FREEPI_METER_POLL_MS ?? 60_000);
-const AD_CLIENT_VERSION = process.env.FREEPI_AD_CLIENT_VERSION ?? "0.6.23";
+// The API gates free completions on x-client-version >= the server's `min`
+// (HTTP 426 upgrade_required). Resolve it from /client-version so an upstream
+// CLI minimum bump doesn't silently break every request.
+const FALLBACK_CLIENT_VERSION = "0.6.28";
+const VERSION_TTL_MS = 5 * 60_000;
+let cachedClientVersion: string | null = process.env.FREEPI_AD_CLIENT_VERSION ?? null;
+let versionFetchedAt = 0;
 const BANNER_MIN_REFRESH_MS = 60_000;
 // The server only keeps free completions open for minutes after an impression,
 // not an hour — the old 60-min window let a stale launch ad skip the first
@@ -49,6 +55,36 @@ function configPath(): string {
 /** Token mirror used by the meter (the live store is the server credential DB). */
 function readToken(): string {
   try { return JSON.parse(readFileSync(CREDS, "utf8")).token ?? ""; } catch { return ""; }
+}
+
+/** Version the server will accept on x-client-version. An env override always
+ *  wins; otherwise take `latest` from /client-version (falling back to `min`
+ *  and finally to a pinned known-good version when offline). */
+async function getClientVersion(): Promise<string> {
+  if (cachedClientVersion) {
+    if (process.env.FREEPI_AD_CLIENT_VERSION) return cachedClientVersion;
+    if (Date.now() - versionFetchedAt < VERSION_TTL_MS) return cachedClientVersion;
+  }
+  const tok = readToken();
+  if (tok) {
+    try {
+      const res = await fetch(BASE + "/client-version", {
+        headers: { authorization: `Bearer ${tok}` },
+        signal: AbortSignal.timeout(3_000),
+      });
+      if (res.ok) {
+        const d = await res.json();
+        const v: unknown = typeof d?.latest === "string" ? d.latest : d?.min;
+        if (typeof v === "string" && /^\d+\.\d+/.test(v)) {
+          cachedClientVersion = v;
+          versionFetchedAt = Date.now();
+          log("client version -> " + v);
+          return v;
+        }
+      }
+    } catch (e: any) { log("client-version fetch failed: " + (e?.message ?? e)); }
+  }
+  return cachedClientVersion || FALLBACK_CLIENT_VERSION;
 }
 
 async function post(path: string, body: unknown, token?: string, headers?: Record<string, string>): Promise<{ ok: boolean; status: number; data: any }> {
@@ -323,9 +359,10 @@ async function fetchAd(slot: string, trigger?: string): Promise<any> {
   const headers: Record<string, string> = {
     authorization: `Bearer ${tok}`,
     "x-session-id": adSessionId,
-    "x-client-version": AD_CLIENT_VERSION,
+    "x-client-version": await getClientVersion(),
     "x-client-os": process.platform,
     "x-client-arch": arch(),
+    "x-ad-layout": "2", // cli >= 0.6.28
     ...localeHeaders(),
   };
   if (currentTurnId) headers["x-turn-id"] = currentTurnId;

@@ -31,7 +31,13 @@ const HOME = homedir();
 const CREDS = process.env.FREEPI_CREDS || join(HOME, ".free-pi/agent/credentials.json");
 const BASE = "https://api.freepi.ai";
 const PROVIDER = "freepi";
-const AD_CLIENT_VERSION = process.env.FREEPI_AD_CLIENT_VERSION ?? "0.6.23";
+// The API gates free completions on x-client-version >= the server's `min`
+// (HTTP 426 upgrade_required). Resolve the accepted version from /client-version
+// instead of pinning a CLI version that goes stale on every upstream bump.
+const FALLBACK_CLIENT_VERSION = "0.6.28";
+const VERSION_TTL_MS = 5 * 60_000;
+let cachedClientVersion = process.env.FREEPI_AD_CLIENT_VERSION || null;
+let versionFetchedAt = 0;
 const AD_REFRESH_MS = Number(process.env.FREEPI_AD_REFRESH_MS ?? 3 * 60_000);
 const AD_STALE_MS = 90_000;             // request-path warm when the last impression is older
 const AD_WARM_TIMEOUT_MS = 4_000;       // never stall a model call longer than this
@@ -45,6 +51,36 @@ function log(msg) {
 
 function readToken() {
   try { return JSON.parse(readFileSync(CREDS, "utf8")).token ?? ""; } catch { return ""; }
+}
+
+/** Version the server will accept on x-client-version. An env override always
+ *  wins; otherwise take `latest` from /client-version (falling back to `min`
+ *  and finally to a pinned known-good version when offline). */
+async function getClientVersion() {
+  if (cachedClientVersion) {
+    if (process.env.FREEPI_AD_CLIENT_VERSION) return cachedClientVersion;
+    if (Date.now() - versionFetchedAt < VERSION_TTL_MS) return cachedClientVersion;
+  }
+  const tok = readToken();
+  if (tok) {
+    try {
+      const res = await fetch(BASE + "/client-version", {
+        headers: { authorization: `Bearer ${tok}` },
+        signal: AbortSignal.timeout(3_000),
+      });
+      if (res.ok) {
+        const d = await res.json();
+        const v = typeof d?.latest === "string" ? d.latest : d?.min;
+        if (typeof v === "string" && /^\d+\.\d+/.test(v)) {
+          cachedClientVersion = v;
+          versionFetchedAt = Date.now();
+          log("client version -> " + v);
+          return v;
+        }
+      }
+    } catch (e) { log("client-version fetch failed: " + (e?.message ?? e)); }
+  }
+  return cachedClientVersion || FALLBACK_CLIENT_VERSION;
 }
 
 async function post(path, body, token, headers) {
@@ -86,9 +122,10 @@ async function fetchAd(slot, trigger) {
   const headers = {
     authorization: `Bearer ${tok}`,
     "x-session-id": adSessionId,
-    "x-client-version": AD_CLIENT_VERSION,
+    "x-client-version": await getClientVersion(),
     "x-client-os": process.platform,
     "x-client-arch": arch(),
+    "x-ad-layout": "2", // cli >= 0.6.28
     ...localeHeaders(),
   };
   if (currentTurnId) headers["x-turn-id"] = currentTurnId;
@@ -172,7 +209,7 @@ export default {
           currentTurnId = crypto.randomUUID();
           const warm = await warmBounded("user_message", {});
           event.headers["x-session-id"] = adSessionId;
-          event.headers["x-client-version"] = AD_CLIENT_VERSION;
+          event.headers["x-client-version"] = await getClientVersion();
           event.headers["x-turn-id"] = currentTurnId;
           log(`model.request kind=${event.kind ?? "?"} warm=${warm} turn=${currentTurnId.slice(0, 8)}`);
         },
@@ -186,6 +223,15 @@ export default {
       await ctx.session.hook("retry", async (event) => {
         const msg = String(event.error?.message ?? "");
         const status = Number(event.error?.status ?? 0);
+        // server raised min since our last check — refresh and retry with the
+        // newly advertised version instead of failing the whole turn
+        if (status === 426 || /upgrade_required|below the required minimum/i.test(msg)) {
+          cachedClientVersion = null;
+          versionFetchedAt = 0;
+          log("upgrade_required — refreshed client version, retrying");
+          event.decision = { retry: true, delay: 500 };
+          return;
+        }
         if (!/ads/i.test(msg)) return;
         if (status && status !== 403) return;
         if (event.attempt >= 3) return;

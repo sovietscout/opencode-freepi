@@ -1,6 +1,6 @@
 {
   "name": "opencode-freepi",
-  "version": "0.6.1",
+  "version": "0.6.2",
   "description": "free-pi (freepi.ai) for OpenCode: credits meter, device-flow login, model catalog sync, ad parity",
   "license": "MIT",
   "type": "module",
