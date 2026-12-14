@@ -184,26 +184,45 @@ function subscribeMeter(fn: () => void): () => void {
   };
 }
 
+function hexColor(c: any): string | undefined {
+  const b = c?.buffer;
+  if (b && typeof b === "object") {
+    return "#" + [b[0] ?? 0, b[1] ?? 0, b[2] ?? 0]
+      .map((v: number) => Number(v).toString(16).padStart(2, "0")).join("");
+  }
+  return typeof c === "string" ? c : undefined;
+}
+
 function Meter(props: any) {
   const api = props.api;
   const [meter, setMeter] = createSignal<Meter | null>(sharedMeter);
   onCleanup(subscribeMeter(() => setMeter(sharedMeter)));
-  const hex = (c: any): string | undefined => {
-    const b = c?.buffer;
-    if (b && typeof b === "object") {
-      return "#" + [b[0] ?? 0, b[1] ?? 0, b[2] ?? 0]
-        .map((v: number) => Number(v).toString(16).padStart(2, "0")).join("");
-    }
-    return typeof c === "string" ? c : undefined;
-  };
   const color = (m: Meter | null) => {
     const t = api?.theme?.text;
     if (!m || !t) return undefined;
-    if (m.kind === "auth") return hex(t.feedback?.warning?.base);
-    if (m.kind === "error") return hex(t.feedback?.error?.base);
-    return hex(t.muted);
+    if (m.kind === "auth") return hexColor(t.feedback?.warning?.base);
+    if (m.kind === "error") return hexColor(t.feedback?.error?.base);
+    return hexColor(t.muted);
   };
   return <text fg={color(meter())}>{meter() ? ` ${meter().text}` : " free-pi …"}</text>;
+}
+
+/** Footer line for the ad on screen. Shown only while a free-pi model is selected. */
+function AdLine(props: any) {
+  const api = props.api;
+  const [ad, setAd] = createSignal<ShownAd | null>(sharedAd);
+  const listener = () => setAd(sharedAd);
+  adListeners.add(listener);
+  onCleanup(() => { adListeners.delete(listener); });
+  const tint = () => {
+    const t = api?.theme?.text;
+    return t ? hexColor(t.muted) : undefined;
+  };
+  return (
+    <text fg={tint()}>
+      {ad() ? adLine(ad()!) : " free-pi · ad slot idle"}
+    </text>
+  );
 }
 
 /* ---------------- login (GitHub device flow) ---------------- */
@@ -353,6 +372,23 @@ let lastBannerClickToken: string | undefined;
 let lastInlineClickToken: string | undefined;
 let turnCount = 0;
 
+/** The ad currently on screen. Module-level so a footer remount keeps showing it. */
+type ShownAd = { headline: string; cta: string; brand?: string; clickUrl: string; clickToken: string };
+let sharedAd: ShownAd | null = null;
+const adListeners = new Set<() => void>();
+function setSharedAd(ad: ShownAd | null) {
+  sharedAd = ad;
+  adListeners.forEach((fn) => fn());
+}
+
+/** One footer line: the creative the CLI shows, trimmed to what fits the status area. */
+function adLine(ad: ShownAd): string {
+  const head = ad.headline.replace(/\s+/g, " ").trim();
+  const cta = ad.cta.replace(/\s+/g, " ").trim();
+  const text = head.length > 72 ? head.slice(0, 71).trimEnd() + "…" : head;
+  return ` ad · ${text}${cta ? ` → ${cta}` : ""}`;
+}
+
 function isGravityImpUrl(raw: any): boolean {
   if (!raw) return false;
   try {
@@ -394,7 +430,17 @@ async function fetchAd(slot: string, trigger?: string): Promise<any> {
   const res = await fetch(`${BASE}/ads/next?slot=${slot}`, { headers });
   log(`ads/next slot=${slot} trigger=${trigger ?? "-"} -> ${res.status}`);
   if (res.status === 204 || !res.ok) return;
-  return await res.json().catch(() => undefined);
+  const ad = await res.json().catch(() => undefined);
+  if (ad?.creative?.headline) {
+    setSharedAd({
+      headline: String(ad.creative.headline),
+      cta: String(ad.creative.cta ?? ""),
+      brand: ad.creative.brand_name ? String(ad.creative.brand_name) : undefined,
+      clickUrl: String(ad.click_url ?? ""),
+      clickToken: String(ad.click_token ?? ""),
+    });
+  }
+  return ad;
 }
 
 async function reportImpression(ad: any, slot: "banner" | "inline"): Promise<void> {
@@ -458,6 +504,12 @@ export default {
     api.ui.slot({
       append: "prompt.footer.status",
       render: () => (isFreepi() ? <Meter api={api} /> : null),
+    });
+
+    // The ad the CLI would show, as its own footer line.
+    api.ui.slot({
+      append: "prompt.footer.status",
+      render: () => (isFreepi() ? <AdLine api={api} /> : null),
     });
 
     let loggingIn = false;

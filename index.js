@@ -431,6 +431,11 @@ export default {
           const adToken = takeRenderedAdToken();
           if (adToken) event.headers["x-freepi-ad-token"] = adToken;
           if (costArm) event.headers["x-freepi-cost-exp"] = costArm;
+          // Capability declarations, same as the CLI sends while ad context is on.
+          if (enabled) {
+            event.headers["x-sponsored-ok"] = "1";
+            event.headers["x-sponsored-link"] = "1";
+          }
           log(`model.request kind=${event.kind ?? "?"} warm=${warm} turn=${currentTurnId.slice(0, 8)} arm=${costArm ?? "-"} ctx=${ctx ? (enabled ? "text" : "none") : "-"}`);
         },
         { providerID: PROVIDER },
