@@ -20,6 +20,19 @@ import { createSignal, onCleanup } from "solid-js";
 
 const HOME = homedir();
 const CREDS = process.env.FREEPI_CREDS || join(HOME, ".free-pi/agent/credentials.json");
+// Ad context is only sent with a current consent receipt and while the Gravity
+// pixel is not switched off (CLI parity); otherwise the client opts out with
+// `x-ad-context: none` so the server keeps no copy of the conversation.
+const CONSENT_PATH = process.env.FREEPI_AGENT_DIR
+  ? join(process.env.FREEPI_AGENT_DIR, "consent.json")
+  : join(HOME, ".free-pi/agent/consent.json");
+
+function adContextEnabled(): boolean {
+  if (process.env.FREEPI_NO_GRAVITY_PIXEL === "1") return false;
+  try {
+    return JSON.parse(readFileSync(CONSENT_PATH, "utf8")).version === CONSENT_VERSION;
+  } catch { return false; }
+}
 const BASE = "https://api.freepi.ai";
 const PROVIDER = "freepi";
 const CONSENT_VERSION = "4";
@@ -27,10 +40,13 @@ const POLL_MS = Number(process.env.FREEPI_METER_POLL_MS ?? 60_000);
 // The API gates free completions on x-client-version >= the server's `min`
 // (HTTP 426 upgrade_required). Resolve it from /client-version so an upstream
 // CLI minimum bump doesn't silently break every request.
-const FALLBACK_CLIENT_VERSION = "0.6.28";
+const FALLBACK_CLIENT_VERSION = "0.6.35";
 const VERSION_TTL_MS = 5 * 60_000;
 let cachedClientVersion: string | null = process.env.FREEPI_AD_CLIENT_VERSION ?? null;
 let versionFetchedAt = 0;
+// Server-assigned inference cost A/B arm (x-freepi-cost-exp), sent on ad pulls
+// when /client-version advertises one — same identity set as the CLI.
+let costArm: string | null = null;
 const BANNER_MIN_REFRESH_MS = 60_000;
 // The server only keeps free completions open for minutes after an impression,
 // not an hour — the old 60-min window let a stale launch ad skip the first
@@ -69,16 +85,19 @@ async function getClientVersion(): Promise<string> {
   if (tok) {
     try {
       const res = await fetch(BASE + "/client-version", {
-        headers: { authorization: `Bearer ${tok}` },
+        // opts this account into the arm being returned (CLI parity)
+        headers: { authorization: `Bearer ${tok}`, "x-freepi-cost-exp": "1" },
         signal: AbortSignal.timeout(3_000),
       });
       if (res.ok) {
         const d = await res.json();
+        const arm: unknown = d?.cost_experiment?.arm;
+        costArm = typeof arm === "string" && arm ? arm : null;
         const v: unknown = typeof d?.latest === "string" ? d.latest : d?.min;
         if (typeof v === "string" && /^\d+\.\d+/.test(v)) {
           cachedClientVersion = v;
           versionFetchedAt = Date.now();
-          log("client version -> " + v);
+          log("client version -> " + v + " arm=" + (costArm ?? "-"));
           return v;
         }
       }
@@ -365,6 +384,11 @@ async function fetchAd(slot: string, trigger?: string): Promise<any> {
     "x-ad-layout": "2", // cli >= 0.6.28
     ...localeHeaders(),
   };
+  // Ad context: this half renders the ad but has no conversation text of its
+  // own, so it either opts out explicitly or lets the server keep what the
+  // completion requests carried. Never send `none` while the text is enabled.
+  if (!adContextEnabled()) headers["x-ad-context"] = "none";
+  if (costArm) headers["x-freepi-cost-exp"] = costArm;
   if (currentTurnId) headers["x-turn-id"] = currentTurnId;
   if (trigger) headers["x-ad-trigger"] = trigger;
   const res = await fetch(`${BASE}/ads/next?slot=${slot}`, { headers });
@@ -380,7 +404,7 @@ async function reportImpression(ad: any, slot: "banner" | "inline"): Promise<voi
   else lastBannerClickToken = ad.click_token;
   log(`impression: ad=${ad.ad_id} slot=${slot} source=${ad.source ?? "?"} token_changed=${tokenChanged ? "yes" : "no"}`);
   let impFired = false;
-  if (ad.source === "gravity" && isGravityImpUrl(ad.imp_url)) {
+  if (ad.source === "gravity" && isGravityImpUrl(ad.imp_url) && process.stdout.isTTY === true) {
     try { fetch(ad.imp_url, { method: "GET" }).catch(() => {}); impFired = true; } catch {}
   }
   try {

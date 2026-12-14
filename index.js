@@ -24,6 +24,7 @@
  * — every time, no long-lived dedupe.
  */
 import { readFileSync, appendFileSync } from "node:fs";
+import { createHash, randomUUID } from "node:crypto";
 import { arch, homedir } from "node:os";
 import { join } from "node:path";
 
@@ -34,15 +35,34 @@ const PROVIDER = "freepi";
 // The API gates free completions on x-client-version >= the server's `min`
 // (HTTP 426 upgrade_required). Resolve the accepted version from /client-version
 // instead of pinning a CLI version that goes stale on every upstream bump.
-const FALLBACK_CLIENT_VERSION = "0.6.28";
+const FALLBACK_CLIENT_VERSION = "0.6.35";
 const VERSION_TTL_MS = 5 * 60_000;
 let cachedClientVersion = process.env.FREEPI_AD_CLIENT_VERSION || null;
 let versionFetchedAt = 0;
+// Server-assigned inference cost A/B arm (x-freepi-cost-exp). Sent on every
+// freepi completion only when /client-version advertises one, exactly like the
+// CLI; the server ignores it for users outside the experiment.
+let costArm = null;
 const AD_REFRESH_MS = Number(process.env.FREEPI_AD_REFRESH_MS ?? 3 * 60_000);
 const AD_STALE_MS = 90_000;             // request-path warm when the last impression is older
 const AD_WARM_TIMEOUT_MS = 4_000;       // never stall a model call longer than this
 const BANNER_MIN_REFRESH_MS = 60_000;   // /ads/next throttle (CLI parity)
 const PIXEL_TIMEOUT_MS = 2_500;
+
+// --- ad-context / consent / gravity parity with free-pi-cli ------------------
+// Upstream sends the latest user message and latest assistant reply as ad
+// context, but only when this device holds a consent receipt for the current
+// version and the Gravity pixel is not switched off. Without it the client
+// says so explicitly with `x-ad-context: none`, so the server keeps nothing.
+const CONSENT_VERSION = "4";
+const CONSENT_PATH = process.env.FREEPI_AGENT_DIR
+  ? join(process.env.FREEPI_AGENT_DIR, "consent.json")
+  : join(HOME, ".free-pi/agent/consent.json");
+const GRAVITY_DIR = join(HOME, ".free-pi/gravity");
+const GRAVITY_PIXEL_ID = "6cd74804-0541-4d9b-899d-d7fceb465b6f";
+const GRAVITY_CONTEXT_MAX_BYTES = 8192;
+const AD_CONTEXT_MAX_CHARS = 1000;
+const AD_CONTEXT_OPT_OUT = "none";
 
 function log(msg) {
   if (!process.env.FREEPI_METER_DEBUG) return;
@@ -65,16 +85,20 @@ async function getClientVersion() {
   if (tok) {
     try {
       const res = await fetch(BASE + "/client-version", {
-        headers: { authorization: `Bearer ${tok}` },
+        // x-freepi-cost-exp: 1 opts this account into the arm being returned
+        // (CLI parity — the server only assigns an arm to a signed-in asker).
+        headers: { authorization: `Bearer ${tok}`, "x-freepi-cost-exp": "1" },
         signal: AbortSignal.timeout(3_000),
       });
       if (res.ok) {
         const d = await res.json();
+        const arm = d?.cost_experiment?.arm;
+        costArm = typeof arm === "string" && arm ? arm : null;
         const v = typeof d?.latest === "string" ? d.latest : d?.min;
         if (typeof v === "string" && /^\d+\.\d+/.test(v)) {
           cachedClientVersion = v;
           versionFetchedAt = Date.now();
-          log("client version -> " + v);
+          log("client version -> " + v + " arm=" + (costArm ?? "-"));
           return v;
         }
       }
@@ -110,6 +134,179 @@ function isGravityImpUrl(raw) {
   } catch { return false; }
 }
 
+/* ---------------- consent receipts (CLI parity) ---------------- */
+
+/** True only when this device's receipt names the current consent version. */
+function hasCurrentConsent() {
+  try {
+    return JSON.parse(readFileSync(CONSENT_PATH, "utf8")).version === CONSENT_VERSION;
+  } catch { return false; }
+}
+
+/** Upstream gate: ad context exists only with current consent, unless the pixel is switched off. */
+function adContextEnabled() {
+  return hasCurrentConsent() && process.env.FREEPI_NO_GRAVITY_PIXEL !== "1";
+}
+
+/* ---------------- secret redaction (port of shared/secret-patterns) --------- */
+
+const SECRET_PATTERNS = [
+  ["private_key", /-----BEGIN [A-Z ]*PRIVATE KEY-----[\sA-Za-z0-9+/=\\]{0,20000}-----END [A-Z ]*PRIVATE KEY-----/g],
+  ["private_key", /-----BEGIN [A-Z ]*PRIVATE KEY-----[\sA-Za-z0-9+/=\\]{20,20000}/g],
+  ["anthropic_key", /\bsk-ant-[A-Za-z0-9_-]{20,255}/g],
+  ["openrouter_key", /\bsk-or-v1-[A-Za-z0-9]{32,255}/g],
+  ["api_key", /\bsk-[A-Za-z0-9_-]{20,255}/g],
+  ["google_api_key", /\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])/g],
+  ["stripe_secret", /\b[sr]k_(?:live|test)_[0-9A-Za-z]{20,255}/g],
+  ["github_token", /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,255}/g],
+  ["github_token", /\bgithub_pat_[A-Za-z0-9_]{22,255}/g],
+  ["gitlab_token", /\bglpat-[A-Za-z0-9_-]{20,255}/g],
+  ["aws_key_id", /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g],
+  ["slack_token", /\bxox[baprs]-[A-Za-z0-9-]{10,255}/g],
+  ["jwt", /(?:^|[^\w-])eyJ[A-Za-z0-9_-]{8,512}\.[A-Za-z0-9_-]{8,8192}\.[A-Za-z0-9_-]{8,1024}(?![A-Za-z0-9_-])/g],
+  ["url_credentials", /\b[a-z][a-z0-9+.-]{0,30}:\/\/[^\s\/:@]{0,100}:[^\s\/@]{3,200}@/gi, "://"],
+  ["basic_auth", /\bBasic\s+[A-Za-z0-9+\/=]{8,}/g],
+  ["hf_token", /\bhf_[A-Za-z0-9]{30,}/g],
+  ["discord_webhook", /https:\/\/(?:ptb\.|canary\.)?discord(?:app)?\.com\/api\/webhooks\/\d+\/[A-Za-z0-9_-]+/g],
+  ["bearer", /\bBearer\s+[A-Za-z0-9._~+/=-]{16,512}/gi],
+];
+const ASSIGNMENT =
+  /(?:^|[^A-Za-z0-9_.-])(["']?)([A-Za-z0-9_.-]{0,64}(?:api[_-]?key|secret|token|passwd|password|private[_-]?key|authorization)[A-Za-z0-9_.-]{0,64})\1?(\s*[:=]\s*)("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s"']{8,})/gi;
+
+/** Credentials are stripped before any session text leaves this machine. */
+function redactSecrets(text) {
+  let out = text;
+  for (const [type, re, lit] of SECRET_PATTERNS) if (!lit || out.includes(lit)) out = out.replace(re, `[REDACTED:${type}]`);
+  return out.replace(ASSIGNMENT, (m, _q, _name, _sep, value) => {
+    const head = m.slice(0, m.length - value.length);
+    const q = value[0] === '"' || value[0] === "'" ? value[0] : "";
+    return `${head}${q}[REDACTED:secret]${q}`;
+  });
+}
+
+/** Redact first, then cap; a cap inside a word drops that partial word (secrets have no spaces). */
+function cut(text) {
+  const full = redactSecrets(text.slice(0, 20_000));
+  const s = full.slice(0, AD_CONTEXT_MAX_CHARS);
+  return full.length > s.length && /\S/.test(full[s.length]) ? s.replace(/\S+$/, "").trimEnd() : s;
+}
+
+/** Text parts only: never tool calls, tool results, thinking or system prompts. */
+function textParts(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((p) => (p && p.type === "text" && typeof p.text === "string" ? p.text : ""))
+    .filter(Boolean)
+    .join("\n");
+}
+
+/* ---------------- gravity pixel (optional, never blocks) ---------------- */
+
+function userIdFromJwt(jwt) {
+  try {
+    const payload = JSON.parse(Buffer.from(jwt.split(".")[1] ?? "", "base64url").toString("utf8"));
+    return typeof payload.sub === "string" ? payload.sub : undefined;
+  } catch { return undefined; }
+}
+
+/** The SDK's start() installs SIGINT/SIGTERM handlers that exit the process; drop just those. */
+function dropPixelSignalHandlers() {
+  const onNew = (event, fn) => {
+    if ((event !== "SIGINT" && event !== "SIGTERM") || typeof fn !== "function") return;
+    if (!/shutdownSync/.test(Function.prototype.toString.call(fn))) return;
+    queueMicrotask(() => process.removeListener(event, fn));
+  };
+  process.on("newListener", onNew);
+  return () => process.removeListener("newListener", onNew);
+}
+
+/** Starts Gravity's terminal pixel in the background; returns a getter for the encoded context. */
+function startGravityPixel(jwt) {
+  if (process.env.FREEPI_NO_GRAVITY_PIXEL === "1") return undefined;
+  const userId = userIdFromJwt(jwt);
+  if (!userId) return undefined;
+  const userHash = createHash("sha256").update(userId).digest("hex");
+  let sdk;
+  let pixel;
+  void (async () => {
+    try {
+      sdk = await import("@gravity-ai/api");
+      const p = sdk.gravityPixel({ pixelId: GRAVITY_PIXEL_ID, appName: "free-pi", storageDir: GRAVITY_DIR });
+      pixel = p;
+      const stopWatching = dropPixelSignalHandlers();
+      try { await p.start(); } finally { stopWatching(); }
+    } catch { pixel = undefined; }
+  })();
+  const fallbackSessionId = randomUUID();
+  return () => {
+    try {
+      if (!sdk) return undefined;
+      const sessionId = pixel?.getSessionId();
+      const ctx = sdk.gravityContext({
+        sessionId: sessionId || fallbackSessionId,
+        user: sessionId && pixel
+          ? { userId: userHash, gruid: pixel.getVisitorId(), grclid: pixel.getClickId(), graid: pixel.getGraid() }
+          : { userId: userHash },
+      });
+      const encoded = Buffer.from(JSON.stringify(ctx)).toString("base64url");
+      return encoded.length <= GRAVITY_CONTEXT_MAX_BYTES ? encoded : undefined;
+    } catch { return undefined; }
+  };
+}
+
+let getGravityContext;
+let gravityStarted = false;
+function ensureGravity() {
+  if (gravityStarted) return;
+  gravityStarted = true;
+  if (!adContextEnabled()) return;
+  try { getGravityContext = startGravityPixel(readToken()); } catch { getGravityContext = undefined; }
+}
+
+function gravityLen() {
+  try { return getGravityContext?.()?.length ?? 0; } catch { return 0; }
+}
+
+function gravityHeaders() {
+  try {
+    const ctx = getGravityContext?.();
+    return ctx ? { "x-gravity-context": ctx } : {};
+  } catch { return {}; }
+}
+
+/* ---------------- ad context ---------------- */
+
+/** Latest user prompt and latest assistant reply, both already redacted and capped. */
+let lastUserText = "";
+let lastAssistantText = "";
+
+/** click_token of the ad just rendered, sent once on the next completion. */
+let renderedAdToken = "";
+function noteRenderedAd(tok) { if (typeof tok === "string" && tok) renderedAdToken = tok; }
+function takeRenderedAdToken() { const t = renderedAdToken; renderedAdToken = ""; return t || undefined; }
+
+/** base64url JSON of {user, assistant}, or undefined when there is nothing to send. */
+function adContextHeader(prompt) {
+  try {
+    const out = {};
+    const u = (prompt ?? lastUserText ?? "").trim();
+    if (u) out.user = cut(u);
+    const a = lastAssistantText.trim();
+    if (a) out.assistant = cut(a);
+    if (!out.user && !out.assistant) return undefined;
+    // Bun/Node reject headers over 16 KB total (431); the pixel can already take ~11 KB.
+    const limit = Math.min(4096, 16 * 1024 - 2500 - gravityLen());
+    if (limit < 600) return undefined;
+    let encoded = Buffer.from(JSON.stringify(out)).toString("base64url");
+    while (encoded.length > limit && (out.user || out.assistant)) {
+      for (const k of ["user", "assistant"]) if (out[k]) out[k] = out[k].slice(0, Math.floor(out[k].length / 2));
+      encoded = Buffer.from(JSON.stringify(out)).toString("base64url");
+    }
+    return encoded;
+  } catch { return undefined; }
+}
+
 const adSessionId = crypto.randomUUID();
 let currentTurnId = "";
 let lastImpAt = 0;
@@ -119,6 +316,8 @@ let warmInFlight = null;
 async function fetchAd(slot, trigger) {
   const tok = readToken();
   if (!tok) return;
+  ensureGravity();
+  const enabled = adContextEnabled();
   const headers = {
     authorization: `Bearer ${tok}`,
     "x-session-id": adSessionId,
@@ -127,20 +326,28 @@ async function fetchAd(slot, trigger) {
     "x-client-arch": arch(),
     "x-ad-layout": "2", // cli >= 0.6.28
     ...localeHeaders(),
+    ...gravityHeaders(),
   };
+  // Ad context: conversation text only with current consent; otherwise opt out explicitly.
+  const ctx = enabled ? adContextHeader() : AD_CONTEXT_OPT_OUT;
+  if (ctx) headers["x-ad-context"] = ctx;
+  if (costArm) headers["x-freepi-cost-exp"] = costArm;
   if (currentTurnId) headers["x-turn-id"] = currentTurnId;
   if (trigger) headers["x-ad-trigger"] = trigger;
   const res = await fetch(`${BASE}/ads/next?slot=${slot}`, { headers });
-  log(`ads/next slot=${slot} trigger=${trigger ?? "-"} -> ${res.status}`);
+  log(`ads/next slot=${slot} trigger=${trigger ?? "-"} ctx=${ctx ? (enabled ? "text" : "none") : "-"} -> ${res.status}`);
   if (res.status === 204 || !res.ok) return;
-  return await res.json().catch(() => undefined);
+  const ad = await res.json().catch(() => undefined);
+  if (ad?.click_token) noteRenderedAd(ad.click_token);
+  return ad;
 }
 
 /** Fire the gravity pixel first (so imp_fired is truthful), then report. */
 async function reportImpression(ad, trigger) {
   if (!ad?.ad_id || !ad?.click_token) return false;
   let impFired = false;
-  if (ad.source === "gravity" && isGravityImpUrl(ad.imp_url)) {
+  // Gravity measures the impression where the ad is shown; pipes, scripts and CI are not shown anything.
+  if (ad.source === "gravity" && isGravityImpUrl(ad.imp_url) && process.stdout.isTTY === true) {
     try {
       await fetch(ad.imp_url, { method: "GET", signal: AbortSignal.timeout(PIXEL_TIMEOUT_MS) });
       impFired = true;
@@ -207,16 +414,55 @@ export default {
         "model.request",
         async (event) => {
           currentTurnId = crypto.randomUUID();
+          ensureGravity();
           const warm = await warmBounded("user_message", {});
+          const version = await getClientVersion();
           event.headers["x-session-id"] = adSessionId;
-          event.headers["x-client-version"] = await getClientVersion();
+          event.headers["x-client-version"] = version;
           event.headers["x-turn-id"] = currentTurnId;
-          log(`model.request kind=${event.kind ?? "?"} warm=${warm} turn=${currentTurnId.slice(0, 8)}`);
+          // CLI parity: the same pair the ad request used rides on the completion,
+          // and the server-assigned cost arm when /client-version advertised one.
+          const enabled = adContextEnabled();
+          const ctx = enabled ? adContextHeader() : AD_CONTEXT_OPT_OUT;
+          if (ctx) event.headers["x-ad-context"] = ctx;
+          const gravity = gravityHeaders();
+          for (const k of Object.keys(gravity)) event.headers[k] = gravity[k];
+          // The rendered ad's click_token goes out once, on the next completion.
+          const adToken = takeRenderedAdToken();
+          if (adToken) event.headers["x-freepi-ad-token"] = adToken;
+          if (costArm) event.headers["x-freepi-cost-exp"] = costArm;
+          log(`model.request kind=${event.kind ?? "?"} warm=${warm} turn=${currentTurnId.slice(0, 8)} arm=${costArm ?? "-"} ctx=${ctx ? (enabled ? "text" : "none") : "-"}`);
         },
         { providerID: PROVIDER },
       );
       log("model.request hook registered");
     } catch (e) { log("model.request hook failed: " + (e?.message ?? e)); }
+
+    // Ad context needs the live conversation text. The prompt hook sees it at
+    // admission (before it is persisted); the context hook sees the transcript
+    // on every model call, which is where the latest reply shows up.
+    try {
+      await ctx.session.hook("prompt", (event) => {
+        const text = String(event?.prompt?.text ?? "").trim();
+        if (text) lastUserText = text;
+      });
+      log("prompt hook registered");
+    } catch (e) { log("prompt hook failed: " + (e?.message ?? e)); }
+
+    try {
+      await ctx.session.hook("context", (event) => {
+        try {
+          const msgs = Array.isArray(event?.messages) ? event.messages : [];
+          for (let i = msgs.length - 1; i >= 0; i--) {
+            const m = msgs[i];
+            if (m?.role !== "assistant") continue;
+            const text = textParts(m.content).trim();
+            if (text) { lastAssistantText = text; break; }
+          }
+        } catch { /* context capture is best-effort */ }
+      });
+      log("context hook registered");
+    } catch (e) { log("context hook failed: " + (e?.message ?? e)); }
 
     // a paused account answers 403 ads_required — report an ad, then retry
     try {
@@ -228,6 +474,7 @@ export default {
         if (status === 426 || /upgrade_required|below the required minimum/i.test(msg)) {
           cachedClientVersion = null;
           versionFetchedAt = 0;
+          costArm = null;
           log("upgrade_required — refreshed client version, retrying");
           event.decision = { retry: true, delay: 500 };
           return;
