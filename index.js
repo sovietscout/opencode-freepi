@@ -281,6 +281,121 @@ function gravityHeaders() {
 let lastUserText = "";
 let lastAssistantText = "";
 
+/* ---------------- tool outcomes (x-freepi-tool-*) ----------------
+ * Parity with the CLI's tool-outcomes extension: pi drops ToolResultMessage.isError
+ * when it builds the wire `tool` message, so a failed call looks identical to a
+ * successful one in the request. OpenCode has the same shape, so the outcomes ride
+ * request headers instead:
+ *
+ *   x-freepi-tool-errors : "v1:id,id" lists failed calls, "v1:" means none failed,
+ *                          "v1x:" means older failures were evicted from the list
+ *   x-freepi-tool-meta   : "v1:id~ms~exit~trunc,..." per-call telemetry, oldest
+ *                          entries dropped past a 1500-byte budget
+ *   x-freepi-compacted   : "v1:<dropped messages>" once, on the request after a
+ *                          compaction
+ *
+ * Everything here comes from real OpenCode hook events: duration from the tool's
+ * own time metadata, the exit code from the shell tool's metadata, and truncation
+ * from the result's own flag. A field OpenCode does not report is left unknown
+ * ("-") rather than invented; an entry with no measurable time is skipped.
+ */
+const TOOL_MAX_IDS = 50;
+const TOOL_META_BUDGET = 1500;
+const TOOL_ID_RE = /^[\w.:-]{1,100}$/;
+const failedToolCalls = [];
+let failedEvicted = false;
+/** id -> tracked call. Replaced per id, so both execute.after passes agree. */
+const toolLedger = new Map();
+let droppedMessages = 0;
+let pendingDropped = 0;
+
+/** Only ids matching the CLI's id filter are reported. */
+function validToolId(id) {
+  return typeof id === "string" && TOOL_ID_RE.test(id);
+}
+
+/** Wall time from the tool's own timestamps, or undefined when it reported none. */
+function toolDurationMs(meta) {
+  const t = meta?.time ?? meta?.timestamps;
+  const start = t?.started ?? t?.start;
+  const end = t?.ended ?? t?.end;
+  if (typeof start !== "number" || typeof end !== "number") return undefined;
+  if (!Number.isFinite(start) || !Number.isFinite(end) || end < start) return undefined;
+  return Math.round(end - start);
+}
+
+/** Exit status: real metadata only. Non-shell tools and unknown codes stay "-". */
+function toolExitCode(tool, meta, failed) {
+  const code = meta?.exitCode ?? meta?.exit_code;
+  if (typeof code === "number" && Number.isFinite(code)) return String(Math.trunc(code));
+  if (typeof code === "string" && /^\d{1,3}$/.test(code)) return code;
+  if (!/^(bash|shell|powershell)$/i.test(String(tool ?? ""))) return "-";
+  return failed ? "-" : "0";
+}
+
+function toolTruncated(meta) {
+  return meta?.truncated === true || meta?.truncation?.truncated === true ? 1 : 0;
+}
+
+function recordToolFailure(id) {
+  if (!validToolId(id)) return;
+  failedToolCalls.push(id);
+  if (failedToolCalls.length > TOOL_MAX_IDS) { failedToolCalls.shift(); failedEvicted = true; }
+}
+
+/**
+ * One execute.after pass. OpenCode runs this hook twice per call: first with the
+ * raw error (id/args only), then again with status "error" and the normalized
+ * error. The second pass carries more, so it replaces the first for the same id,
+ * and a completed pass is never allowed to overwrite a failure.
+ */
+function recordToolOutcome(event) {
+  try {
+    const id = event?.id ?? event?.callID;
+    if (!validToolId(id)) return;
+    const tool = String(event?.tool ?? "");
+    const failed = event?.status === "error";
+    const prev = toolLedger.get(id);
+    // OpenCode fires execute.after twice for a failure (raw, then normalized).
+    // Only the first pass may add the id, or the same call is listed twice.
+    if (failed && !prev?.failed) recordToolFailure(id);
+    if (!failed && prev?.failed) return;
+    const meta = failed ? event?.error?.metadata : event?.result?.metadata;
+    toolLedger.set(id, {
+      tool,
+      failed,
+      duration: toolDurationMs(meta) ?? prev?.duration,
+      exit: toolExitCode(tool, meta, failed),
+      truncated: toolTruncated(meta) || prev?.truncated ? 1 : 0,
+    });
+  } catch { /* telemetry is best-effort; never break a tool call */ }
+}
+
+/** "v1:id~ms~exit~trunc,..." under the byte budget, oldest entries dropped first. */
+function toolMetaHeader() {
+  const entries = [];
+  for (const [id, e] of toolLedger) {
+    if (typeof e.duration !== "number") continue;   // no real timing: skip, never invent
+    const entry = `${id}~${Math.max(0, e.duration)}~${e.exit}~${e.truncated}`;
+    if (entry.length > 150) continue;
+    entries.push(entry);
+  }
+  let bytes = 3;                                    // "v1:"
+  const kept = [];
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const len = entries[i].length + 1;
+    if (bytes + len > TOOL_META_BUDGET && kept.length > 0) break;
+    kept.unshift(entries[i]);
+    bytes += len;
+  }
+  return kept.length ? `v1:${kept.join(",")}` : undefined;
+}
+
+/** "v1:ids" / "v1x:ids"; always sent, like the CLI, so "none failed" is explicit. */
+function toolErrorsHeader() {
+  return `${failedEvicted ? "v1x" : "v1"}:${failedToolCalls.join(",")}`;
+}
+
 /** click_token of the ad just rendered, sent once on the next completion. */
 let renderedAdToken = "";
 function noteRenderedAd(tok) { if (typeof tok === "string" && tok) renderedAdToken = tok; }
@@ -436,12 +551,44 @@ export default {
             event.headers["x-sponsored-ok"] = "1";
             event.headers["x-sponsored-link"] = "1";
           }
-          log(`model.request kind=${event.kind ?? "?"} warm=${warm} turn=${currentTurnId.slice(0, 8)} arm=${costArm ?? "-"} ctx=${ctx ? (enabled ? "text" : "none") : "-"}`);
+          // Tool outcomes: real failures, real timings, and any compaction that
+          // dropped messages. Consumed-once headers are cleared as they go out.
+          event.headers["x-freepi-tool-errors"] = toolErrorsHeader();
+          // The compaction pass itself is the summary request; promote the count
+          // now so it rides the next real request, not the summary.
+          if (event.kind === "compaction") {
+            droppedMessages = pendingDropped;
+            pendingDropped = 0;
+          } else {
+            const toolMeta = toolMetaHeader();
+            if (toolMeta) event.headers["x-freepi-tool-meta"] = toolMeta;
+            if (droppedMessages) {
+              event.headers["x-freepi-compacted"] = `v1:${droppedMessages}`;
+              droppedMessages = 0;
+            }
+          }
+          log(`model.request kind=${event.kind ?? "?"} warm=${warm} turn=${currentTurnId.slice(0, 8)} arm=${costArm ?? "-"} ctx=${ctx ? (enabled ? "text" : "none") : "-"} failed=${failedToolCalls.length}`);
         },
         { providerID: PROVIDER },
       );
       log("model.request hook registered");
     } catch (e) { log("model.request hook failed: " + (e?.message ?? e)); }
+
+    // Tool outcomes: the same events the CLI's tool-outcomes extension reads.
+    try {
+      await ctx.tool.hook("execute.after", (event) => recordToolOutcome(event));
+      log("tool.execute.after hook registered");
+    } catch (e) { log("tool.execute.after hook failed: " + (e?.message ?? e)); }
+
+    // Compaction: count the transcript being summarized and send it once on the
+    // next request, so the server learns how much history was folded away.
+    try {
+      await ctx.session.hook("compaction", (event) => {
+        const msgs = Array.isArray(event?.messages) ? event.messages.length : 0;
+        if (msgs > 0) pendingDropped = msgs;
+      });
+      log("compaction hook registered");
+    } catch (e) { log("compaction hook failed: " + (e?.message ?? e)); }
 
     // Ad context needs the live conversation text. The prompt hook sees it at
     // admission (before it is persisted); the context hook sees the transcript
